@@ -30,6 +30,16 @@ HAL_StatusTypeDef ZigbeeVibrationStore_Service(uint8_t final_flush);
 uint16_t ZigbeeVibrationStore_AsyncCapacity(void);
 HAL_StatusTypeDef ZigbeeVibrationStore_AppendAsync(const int16_t samples[][3], uint16_t count);
 uint32_t ZigbeeVibrationStore_SampleCount(void);
+/* Volatile BLE scratch batch beyond all Zigbee slots. Erase while idle,
+ * then use the shared async page writer and read only after final flush. */
+uint32_t ZigbeeVibrationStore_BleCapacityPoints(void);
+HAL_StatusTypeDef ZigbeeVibrationStore_BleEraseSector(uint32_t sector_offset);
+HAL_StatusTypeDef ZigbeeVibrationStore_BleBegin(uint32_t max_points);
+/* Service an outstanding page without starting the next one, leaving an
+ * idle bus for a bounded read. The watermark counts complete XYZ samples. */
+HAL_StatusTypeDef ZigbeeVibrationStore_BlePollPage(uint32_t *committed_points);
+HAL_StatusTypeDef ZigbeeVibrationStore_BleFinish(void);
+HAL_StatusTypeDef ZigbeeVibrationStore_BleRead(uint32_t first, uint16_t points, uint8_t *data);
 void ZigbeeVibrationStore_GetWriteStats(ZigbeeVibrationWriteStats_t *stats);
 uint8_t ZigbeeVibrationStore_IsReady(void);
 

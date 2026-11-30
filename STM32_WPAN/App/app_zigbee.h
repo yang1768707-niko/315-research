@@ -56,6 +56,7 @@ void APP_ZIGBEE_CommTest(void); /* Diagnostic only; call from task context. */
 uint8_t APP_ZIGBEE_IsAdmissionSleeping(void);
 uint8_t APP_ZIGBEE_IsMeasuring(void);
 uint8_t APP_ZIGBEE_IsTransmitting(void);
+uint8_t APP_ZIGBEE_BleRadioReady(void);
 void APP_ZIGBEE_SetBleConnected(uint8_t connected);
 void APP_ZIGBEE_SetBleRadioIdle(uint8_t idle);
 void APP_ZIGBEE_SetCommissioningWindow(uint8_t open);
