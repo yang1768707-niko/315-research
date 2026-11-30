@@ -896,6 +896,13 @@ uint8_t APP_ZIGBEE_IsTransmitting(void)
           (upload_busy != 0U)) ? 1U : 0U;
 }
 
+uint8_t APP_ZIGBEE_BleRadioReady(void)
+{
+  return ZbApp.zb == NULL ||
+      (ZbApp.radio_exclusive && ZbApp.radio_paused && !ZbApp.startup_wait_active &&
+       !startup_operation_inflight && !persist_restore_inflight);
+}
+
 void APP_ZIGBEE_SetBleConnected(uint8_t connected)
 {
   connected = (connected != 0U) ? 1U : 0U;

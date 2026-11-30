@@ -812,6 +812,14 @@ SVCCTL_UserEvtFlowStatus_t SVCCTL_App_Notification(void *p_Pckt)
 #if (RADIO_ACTIVITY_EVENT != 0)
         case ACI_HAL_END_OF_RADIO_ACTIVITY_VSEVT_CODE:
           /* USER CODE BEGIN RADIO_ACTIVITY_EVENT*/
+          if (p_event_pckt->plen >= sizeof(p_blecore_evt->ecode) +
+                                    sizeof(aci_hal_end_of_radio_activity_event_rp0))
+          {
+            const aci_hal_end_of_radio_activity_event_rp0 *activity =
+                (const aci_hal_end_of_radio_activity_event_rp0 *)p_blecore_evt->data;
+            if (activity->Last_State == 0x02U) /* Peripheral connection */
+              Custom_APP_BleConnectionEventEnd();
+          }
 
           /* USER CODE END RADIO_ACTIVITY_EVENT*/
           break; /* ACI_HAL_END_OF_RADIO_ACTIVITY_VSEVT_CODE */

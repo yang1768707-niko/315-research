@@ -7,6 +7,14 @@
 #include <string.h>
 #define CFG_TASK_DT_SEND_ID 0
 #define CFG_SCH_PRIO_1 0
+#define DT_BLE_NOR_DEFAULT_MS 1000U
+#define DT_BLE_NOR_FOURFOLD_DEFAULT_MS 60000U
+#define DT_BLE_NOR_MAX_MS 60000U
+#define DT_BLE_NOR_ERASE 1U
+static uint8_t CommBleNorPhase;
+static uint32_t CommBleNorTarget,CommBleNorErased,CommBleNorOffset,CommBleNorPoints;
+static uint32_t nor_capacity=500000U;
+static uint32_t ZigbeeVibrationStore_BleCapacityPoints(void) {return nor_capacity;}
 typedef uint8_t tBleStatus;
 #define BLE_STATUS_SUCCESS 0U
 #define BLE_STATUS_BUSY 0x46U
@@ -49,9 +57,9 @@ static unsigned starts,stops,batches,captures;
 static uint8_t fail_hardware,radio_ready=1,scheduled_busy;
 static uint16_t captured_vib,captured_dmic,captured_amic;
 static uint8_t captured_mask;
-static uint16_t DT_CommActiveMask(void) { return CommStoredCapture?CommStoredMask:fake_active; }
+static uint16_t DT_CommActiveMask(void) { return CommStoredCapture?CommStoredMask:(fake_active | (CommBleNorPhase ? COMM_SENSOR_VIBRATION : 0U)); }
 static void DT_CommQueueStatus(uint8_t status,uint16_t mask) { (void)status;(void)mask; }
-static void DT_CommStop(uint16_t mask) {fake_active&=(uint16_t)~mask;stops++;}
+static void DT_CommStop(uint16_t mask) {fake_active&=(uint16_t)~mask;if(mask & COMM_SENSOR_VIBRATION)CommBleNorPhase=0U;stops++;}
 static void DT_StartVibStream(void) {starts++;if(!fail_hardware)fake_active|=COMM_SENSOR_VIBRATION;}
 static void DT_ApplySensorEnableMask(uint8_t mask) {
   starts++;if(!fail_hardware)fake_active=(fake_active&COMM_SENSOR_VIBRATION)|Comm_MaskFromBle(mask);
@@ -60,6 +68,8 @@ static uint8_t APP_ZIGBEE_IsMeasuring(void) {return scheduled_busy;}
 static uint8_t APP_ZIGBEE_IsPendingAuthorization(void) {return 0;}
 static uint8_t APP_ZIGBEE_IsTransmitting(void) {return 0;}
 static uint8_t APP_ZIGBEE_ProtocolReady(void) {return radio_ready;}
+static uint8_t ble_radio_ready=1U;
+static uint8_t APP_ZIGBEE_BleRadioReady(void) {return ble_radio_ready;}
 static uint32_t APP_ZIGBEE_ProtocolNextBatch(void) {return ++batches;}
 static void UTIL_SEQ_SetTask(uint32_t task,uint32_t priority) {(void)task;(void)priority;}
 static uint32_t HAL_GetTick(void) {return 1000;}
@@ -84,9 +94,9 @@ int main(void) {
   assert(DT_CommExecute(&r,&active)==COMM_OK && CommWindows[4]==500);
   r.code=COMM_CMD_SENSOR_ENABLE;r.state=1;
   assert(DT_CommExecute(&r,&active)==COMM_OK && active==16 && CommActiveFactor==1);
-  assert(CommDeadlines[4]==1500 && CommTimedMask==16);
+  assert(CommBleNorPhase==DT_BLE_NOR_ERASE && CommBleNorTarget==13334U && !CommTimedMask);
   unsigned before=starts;
-  assert(DT_CommExecute(&r,&active)==COMM_OK && starts==before && CommDeadlines[4]==1500);
+  assert(DT_CommExecute(&r,&active)==COMM_OK && starts==before && CommBleNorTarget==13334U);
   r.code=COMM_CMD_DECIMATION;r.factor=4;
   assert(DT_CommExecute(&r,&active)==COMM_BUSY && CommFactor==1);
   r.code=COMM_CMD_WINDOW;r.duration_ms=1000;
@@ -104,11 +114,25 @@ int main(void) {
   assert(DT_CommExecute(&r,&active)==COMM_OK && active==0);
   r.source.link=COMM_LINK_BLE;r.mask=COMM_SENSOR_VIBRATION;r.state=1;CommBleCapacity=20;
   assert(DT_CommExecute(&r,&active)==COMM_NOT_READY && active==0);
-  CommBleCapacity=244;scheduled_busy=1;
+  CommBleCapacity=244;ble_radio_ready=0U;before=starts;
+  assert(DT_CommExecute(&r,&active)==COMM_BUSY && active==0 && starts==before);
+  ble_radio_ready=1U;scheduled_busy=1;
   assert(DT_CommExecute(&r,&active)==COMM_BUSY && active==0);scheduled_busy=0;
-  fail_hardware=1;
-  assert(DT_CommExecute(&r,&active)==COMM_HARDWARE_ERROR && active==0);fail_hardware=0;
-  CommWindows[4]=600;r.source.link=COMM_LINK_ZIGBEE;
+  nor_capacity=0U;
+  assert(DT_CommExecute(&r,&active)==COMM_HARDWARE_ERROR && active==0);nor_capacity=500000U;
+  /* The board has 8 MiB, with 0x3c0000 bytes reserved for Zigbee. */
+  nor_capacity=(8388608U-0x3c0000U)/6U;
+  CommFactor=4U;CommWindows[4]=0U;
+  assert(DT_CommExecute(&r,&active)==COMM_OK && CommBleNorTarget==1600020U);
+  assert(CommBleNorPoints==400005U && CommBleNorPhase==DT_BLE_NOR_ERASE);
+  r.state=0U;assert(DT_CommExecute(&r,&active)==COMM_OK && active==0U);
+  r.state=1U;CommWindows[4]=60000U;CommFactor=2U;
+  assert(DT_CommExecute(&r,&active)==COMM_BAD_VALUE && active==0U && !CommBleNorPhase);
+  CommFactor=1U;
+  assert(DT_CommExecute(&r,&active)==COMM_BAD_VALUE && active==0U && !CommBleNorPhase);
+  CommWindows[4]=60001U;CommFactor=4U;
+  assert(DT_CommExecute(&r,&active)==COMM_BAD_VALUE && active==0U && !CommBleNorPhase);
+  CommFactor=1U;CommWindows[4]=600U;r.source.link=COMM_LINK_ZIGBEE;
   assert(DT_CommExecute(&r,&active)==COMM_BAD_VALUE && captures==0);
   CommWindows[4]=500;r.mask=COMM_SENSOR_VIBRATION|COMM_SENSOR_DIGITAL_MIC;
   assert(DT_CommExecute(&r,&active)==COMM_OK && active==20 && captures==1);

@@ -13,6 +13,9 @@
 #define ZB_VIB_FLASH_MAGIC          0x56494232UL
 #define ZB_VIB_SLOT_BYTES           (60U * QSPI_NOR_SECTOR_SIZE)
 #define ZB_VIB_MAX_SLOTS            16U
+#define BLE_VIB_SCRATCH_BASE         (ZB_VIB_MAX_SLOTS * ZB_VIB_SLOT_BYTES)
+#define STORE_ZIGBEE_CAPTURE        1U
+#define STORE_BLE_CAPTURE           2U
 #define ZB_VIB_HEADER_OFFSET        128U
 #define ZB_VIB_DATA_OFFSET          QSPI_NOR_SECTOR_SIZE
 #define ZB_VIB_FEATURE_OFFSET       512U
@@ -55,6 +58,7 @@ static unsigned s_next_slot;
 static uint32_t s_next_sequence;
 static uint32_t s_sample_target;
 static uint32_t s_sample_count;
+static uint32_t s_ble_sample_count;
 static uint32_t s_write_address;
 static uint32_t s_running_crc;
 static uint32_t s_batch_id;
@@ -82,7 +86,7 @@ static HAL_StatusTypeDef Store_StartPage(void)
   return HAL_OK;
 }
 
-HAL_StatusTypeDef ZigbeeVibrationStore_Service(uint8_t final_flush)
+static HAL_StatusTypeDef Store_PollPage(void)
 {
   if (s_dma_length != 0U) {
     HAL_StatusTypeDef status = QspiNor_ProgramService();
@@ -95,6 +99,13 @@ HAL_StatusTypeDef ZigbeeVibrationStore_Service(uint8_t final_flush)
     s_write_address += s_dma_length;
     s_dma_length = 0U;
   }
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef ZigbeeVibrationStore_Service(uint8_t final_flush)
+{
+  HAL_StatusTypeDef status = Store_PollPage();
+  if (status != HAL_OK) return status;
   if (s_page_used == QSPI_NOR_PAGE_SIZE || (final_flush && s_page_used != 0U)) {
     if (Store_StartPage() != HAL_OK) return HAL_ERROR;
     return HAL_BUSY;
@@ -198,6 +209,7 @@ HAL_StatusTypeDef ZigbeeVibrationStore_Init(uint32_t *jedec_id,
 
   s_ready = 0U;
   s_capturing = 0U;
+  s_ble_sample_count = 0U;
   s_upload_batch = 0U;
   memset(&s_overwrite, 0, sizeof(s_overwrite));
   if (QspiNor_Init(jedec_id, &capacity) != HAL_OK)
@@ -335,7 +347,7 @@ HAL_StatusTypeDef ZigbeeVibrationStore_Begin(uint16_t sample_rate_hz,
   }
   s_write_stats.erase_ms = HAL_GetTick() - erase_started;
   QspiNor_ResetProgramTiming();
-  s_capturing = 1U;
+  s_capturing = STORE_ZIGBEE_CAPTURE;
   return HAL_OK;
 }
 
@@ -343,7 +355,7 @@ HAL_StatusTypeDef ZigbeeVibrationStore_Append(const int16_t samples[][3],
                                               uint16_t sample_count)
 {
   if (s_dma_length != 0U) return HAL_BUSY;
-  if ((s_capturing == 0U) || (samples == NULL))
+  if ((s_capturing != STORE_ZIGBEE_CAPTURE) || (samples == NULL))
   {
     return HAL_ERROR;
   }
@@ -387,7 +399,7 @@ HAL_StatusTypeDef ZigbeeVibrationStore_Finish(
   if (s_dma_length != 0U) return HAL_BUSY;
   ZigbeeVibrationFlashHeader_t header;
 
-  if ((s_capturing == 0U) || (s_sample_count == 0U) ||
+  if ((s_capturing != STORE_ZIGBEE_CAPTURE) || (s_sample_count == 0U) ||
       (s_sample_count != s_sample_target))
   {
     return HAL_ERROR;
@@ -420,13 +432,76 @@ void ZigbeeVibrationStore_Abort(void)
 {
   QspiNor_ProgramAbort();
   s_dma_length = 0U;
-  if ((s_capturing != 0U) && (s_states[s_active_slot] == 4U))
+  if ((s_capturing == STORE_ZIGBEE_CAPTURE) && (s_states[s_active_slot] == 4U))
   {
     s_states[s_active_slot] = 0U;
   }
   s_capturing = 0U;
   s_sample_count = 0U;
   s_page_used = 0U;
+}
+
+uint32_t ZigbeeVibrationStore_BleCapacityPoints(void)
+{
+  uint32_t capacity = QspiNor_GetCapacity();
+  if (!s_ready || capacity <= BLE_VIB_SCRATCH_BASE) return 0U;
+  uint32_t bytes = (capacity - BLE_VIB_SCRATCH_BASE) & ~(QSPI_NOR_SECTOR_SIZE - 1U);
+  return bytes / 6U;
+}
+
+HAL_StatusTypeDef ZigbeeVibrationStore_BleEraseSector(uint32_t sector_offset)
+{
+  uint32_t capacity = QspiNor_GetCapacity();
+  if (!s_ready || s_capturing || capacity < BLE_VIB_SCRATCH_BASE + QSPI_NOR_SECTOR_SIZE ||
+      sector_offset > capacity - BLE_VIB_SCRATCH_BASE - QSPI_NOR_SECTOR_SIZE ||
+      sector_offset % QSPI_NOR_SECTOR_SIZE != 0U) return HAL_ERROR;
+  s_ble_sample_count = 0U;
+  return QspiNor_EraseRange(BLE_VIB_SCRATCH_BASE + sector_offset, QSPI_NOR_SECTOR_SIZE);
+}
+
+HAL_StatusTypeDef ZigbeeVibrationStore_BleBegin(uint32_t max_points)
+{
+  if (s_capturing || max_points == 0U || max_points > ZigbeeVibrationStore_BleCapacityPoints())
+    return HAL_ERROR;
+  s_ble_sample_count = 0U;
+  s_sample_target = max_points;
+  s_sample_count = 0U;
+  s_running_crc = UINT32_MAX;
+  s_write_address = BLE_VIB_SCRATCH_BASE;
+  s_fill_page = 0U;
+  s_page_used = 0U;
+  s_dma_length = 0U;
+  memset(&s_write_stats, 0, sizeof(s_write_stats));
+  QspiNor_ResetProgramTiming();
+  s_capturing = STORE_BLE_CAPTURE;
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef ZigbeeVibrationStore_BlePollPage(uint32_t *committed_points)
+{
+  if (s_capturing != STORE_BLE_CAPTURE || committed_points == NULL) return HAL_ERROR;
+  HAL_StatusTypeDef status = Store_PollPage();
+  *committed_points = s_write_stats.bytes / 6U;
+  return status;
+}
+
+HAL_StatusTypeDef ZigbeeVibrationStore_BleFinish(void)
+{
+  if (s_capturing != STORE_BLE_CAPTURE || s_dma_length || s_page_used ||
+      s_write_stats.bytes != s_sample_count * 6U) return HAL_ERROR;
+  s_ble_sample_count = s_sample_count;
+  s_capturing = 0U;
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef ZigbeeVibrationStore_BleRead(uint32_t first, uint16_t points, uint8_t *data)
+{
+  if (s_capturing == STORE_ZIGBEE_CAPTURE) return HAL_ERROR;
+  uint32_t available = s_capturing == STORE_BLE_CAPTURE ?
+      s_write_stats.bytes / 6U : s_ble_sample_count;
+  if (!points || first >= available || points > available - first) return HAL_ERROR;
+  if (s_dma_length) return HAL_BUSY;
+  return QspiNor_Read(BLE_VIB_SCRATCH_BASE + first * 6U, data, (uint32_t)points * 6U);
 }
 
 uint32_t ZigbeeVibrationStore_SampleCount(void)
