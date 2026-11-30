@@ -63,6 +63,7 @@ uint8_t APP_ZIGBEE_IsPendingAuthorization(void);
 uint8_t APP_ZIGBEE_IsAdmissionSleeping(void);
 uint8_t APP_ZIGBEE_IsMeasuring(void);
 uint8_t APP_ZIGBEE_IsTransmitting(void);
+uint8_t APP_ZIGBEE_BleRadioReady(void);
 void APP_ZIGBEE_SetBleConnected(uint8_t connected);
 void APP_ZIGBEE_SetCommissioningWindow(uint8_t open);
 extern uint8_t g_ot_notification_allowed;

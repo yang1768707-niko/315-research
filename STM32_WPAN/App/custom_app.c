@@ -235,6 +235,23 @@ static uint8_t CommFrame[COMM_FRAME_MAX];
 static uint8_t CommFrameCode;
 static uint32_t CommRetryAt;
 static int16_t CommSamples[40][3];
+#define DT_BLE_VIB_QUEUE_POINTS 2048U
+#define DT_BLE_VIB_BURST_THRESHOLD 96U
+#define DT_BLE_VIB_POLL_MS 2U
+#define DT_BLE_NOR_DEFAULT_MS 1000U
+#define DT_BLE_NOR_FOURFOLD_DEFAULT_MS 60000U
+#define DT_BLE_NOR_MAX_MS 60000U
+enum { DT_BLE_NOR_IDLE, DT_BLE_NOR_ERASE, DT_BLE_NOR_CAPTURE, DT_BLE_NOR_REPLAY };
+static uint8_t CommBleNorPhase;
+static uint32_t CommBleNorTarget, CommBleNorPoints, CommBleNorErased, CommBleNorOffset;
+static uint32_t CommBleNorCommitted;
+static uint16_t CommBleNorPrefetched;
+static int16_t CommBleNorReadAhead[sizeof(CommSamples) / sizeof(CommSamples[0])][3];
+static int16_t CommBleVibQueue[DT_BLE_VIB_QUEUE_POINTS][3];
+static uint16_t CommBleVibHead, CommBleVibCount, CommBleFifoPending;
+static uint32_t CommBleVibIndex, CommBleVibPollAt, CommBleDmaStamp;
+static uint8_t CommBleSamplingStopped, CommBleSourceDone, CommBleTxWaiting;
+static volatile uint8_t CommBleVibActive;
 static volatile uint8_t VibFifoIrqPending;
 static uint8_t ZigbeeAudioWindowActive;
 static uint32_t ZigbeeAudioWindowDeadline;
@@ -255,6 +272,36 @@ static int16_t ZigbeeStoreRing[DT_ZB_STORE_RING_POINTS][3];
 static uint16_t ZigbeeStoreHead, ZigbeeStoreTail, ZigbeeStoreCount;
 static uint16_t ZigbeeFifoReadPending;
 static uint8_t ZigbeeVibrationServicing;
+
+enum {
+  DT_VIB_STOP_COMMAND = 1U, DT_VIB_STOP_WINDOW, DT_VIB_STOP_FIFO_OVERRUN,
+  DT_VIB_STOP_STATUS_ERROR, DT_VIB_STOP_DATA_ERROR, DT_VIB_STOP_SEND_ERROR,
+  DT_VIB_STOP_CHANNEL, DT_VIB_STOP_DISCONNECT, DT_VIB_STOP_NOTIFY,
+  DT_VIB_STOP_INDEX, DT_VIB_STOP_EXTERNAL, DT_VIB_STOP_QUEUE_FULL, DT_VIB_STOP_NOR
+};
+
+typedef struct
+{
+  uint8_t active, report_pending, reason, fifo_flags, last_result;
+  uint16_t factor, capacity, fifo_peak, fifo_last, read_max, pending_peak;
+  uint16_t packet_min, packet_max, queue_peak;
+  uint32_t start_ms, elapsed_ms, batch, raw_index, raw_read, clock_hz;
+  uint32_t last_task_ms, last_check_ms, last_read_ms, frame_started_ms;
+  uint32_t task_gap_ms, check_gap_ms, read_gap_ms, pending_max_ms;
+  uint32_t task_calls, retry_skip, held_frame_calls, fifo_checks;
+  uint32_t status_errors, data_errors, packets, samples, busy, send_errors;
+  uint32_t full_packets, short_packets, points_1_8, points_9_16, points_17_plus;
+  uint32_t conn_events, notify_complete, window_complete, conn_complete, conn_max;
+  uint32_t completed_hist[9], completed_recent[16];
+  uint32_t pool_events, pool_last_ms, pool_gap_ms;
+  uint32_t nor_bytes, nor_capture_ms, nor_erase_bytes, nor_live_packets, nor_live_samples;
+  uint8_t nor_capture;
+  uint16_t pool_max_buffers;
+  uint64_t status_cycles, read_cycles, pack_cycles, submit_cycles;
+  uint32_t status_max_cycles, read_max_cycles, pack_max_cycles, submit_max_cycles;
+} DT_VibStreamDiagnostics;
+static DT_VibStreamDiagnostics VibStreamDiag;
+
 static uint32_t ZigbeeCaptureWriteMs, ZigbeeCaptureCommittedBytes;
 
 /* The selected BLE policy is applied after reset, not in an active link.
@@ -301,6 +348,8 @@ static uint16_t DT_CommActiveMask(void);
 static CommResult DT_CommExecute(const CommRequest *request, uint16_t *active);
 static CommResult DT_CommBleSend(const CommSource *source, const uint8_t *frame, uint16_t length);
 static void DT_CommSendTask(void);
+static void DT_BleVibDrain(void);
+static void DT_BleNorPrepare(void);
 static void DT_CommPoll(uint32_t now);
 static uint8_t DT_CommReady(uint8_t vibration);
 static void DT_CommStop(uint16_t mask);
@@ -320,6 +369,10 @@ static void DT_SensorTimerCallback(void);
 static void DT_UpdateStatusLeds(void);
 static void DT_UpdateLowPowerLock(void);
 static void DT_Log(const char *message);
+static uint32_t DT_VibDiagStamp(void);
+static void DT_VibDiagBegin(void);
+static void DT_VibDiagStop(uint8_t reason);
+static void DT_VibDiagReport(void);
 static void DT_ProcessBleAudio(uint32_t now);
 #if (DT_PERIODIC_STREAM_LOGS != 0U)
 static void DT_LogAudioHealth(uint32_t now);
@@ -394,6 +447,7 @@ void Custom_STM_App_Notification(Custom_STM_App_Notification_evt_t *pNotificatio
 
     case CUSTOM_STM_VIB_WAVE_NOTIFY_DISABLED_EVT:
       /* USER CODE BEGIN CUSTOM_STM_VIB_WAVE_NOTIFY_DISABLED_EVT */
+      DT_VibDiagStop(DT_VIB_STOP_NOTIFY);
       Custom_App_Context.Vib_wave_Notification_Status = 0U;
       DT_StopVibStream();
       /* USER CODE END CUSTOM_STM_VIB_WAVE_NOTIFY_DISABLED_EVT */
@@ -470,6 +524,7 @@ void Custom_APP_Notification(Custom_App_ConnHandle_Not_evt_t *pNotification)
 
     case CUSTOM_DISCON_HANDLE_EVT :
       /* USER CODE BEGIN CUSTOM_DISCON_HANDLE_EVT */
+      DT_VibDiagStop(DT_VIB_STOP_DISCONNECT);
       Comm_SetSession(COMM_LINK_BLE,++CommBleSession);
       if (CommStreamLink==COMM_LINK_BLE) {
         CommTimedMask=0;CommFrameLength=0;CommStatusMask=0;CommBatchPending=0;
@@ -596,14 +651,51 @@ void Custom_APP_Init(void)
 }
 
 /* USER CODE BEGIN FD */
-void Custom_APP_TxPoolAvailable(void)
+void Custom_APP_BleWaveNotificationComplete(void)
 {
+  if (!VibStreamDiag.active) return;
+  ++VibStreamDiag.notify_complete;
+  ++VibStreamDiag.window_complete;
+}
+
+void Custom_APP_BleConnectionEventEnd(void)
+{
+  if (!VibStreamDiag.active) return;
+  uint32_t completed = VibStreamDiag.window_complete;
+  VibStreamDiag.window_complete = 0U;
+  VibStreamDiag.conn_complete += completed;
+  VibStreamDiag.completed_recent[VibStreamDiag.conn_events % 16U] = completed;
+  ++VibStreamDiag.conn_events;
+  if (completed > VibStreamDiag.conn_max) VibStreamDiag.conn_max = completed;
+  ++VibStreamDiag.completed_hist[completed < 8U ? completed : 8U];
+}
+
+void Custom_APP_TxPoolAvailable(uint16_t available_buffers)
+{
+  if (VibStreamDiag.active)
+  {
+    uint32_t now = HAL_GetTick();
+    if (VibStreamDiag.pool_events != 0U)
+    {
+      uint32_t gap = now - VibStreamDiag.pool_last_ms;
+      if (gap > VibStreamDiag.pool_gap_ms) VibStreamDiag.pool_gap_ms = gap;
+    }
+    VibStreamDiag.pool_last_ms = now;
+    ++VibStreamDiag.pool_events;
+    if (available_buffers > VibStreamDiag.pool_max_buffers)
+      VibStreamDiag.pool_max_buffers = available_buffers;
+  }
   if (Custom_App_Context.VibStreaming != 0U)
   {
     Custom_App_Context.VibStatPoolAvailable++;
   }
   Custom_App_Context.TxFlowOn = 1U;
   Custom_App_Context.TxRetryTick = 0U;
+  if (CommBleVibActive && CommBleTxWaiting)
+  {
+    CommRetryAt = HAL_GetTick();
+    CommBleTxWaiting = 0U;
+  }
   if (((Custom_App_Context.Sensor_status_Notification_Status != 0U) &&
        (Custom_App_Context.SensorSendPending != 0U)) ||
       ((Custom_App_Context.VibStreaming != 0U) &&
@@ -629,7 +721,15 @@ void Custom_APP_Process(void)
   }
   if (Comm_HasPending())
     DT_ScheduleWorkMode();
+  if (CommBleVibActive && (!CommBleSourceDone || CommBleNorPhase == DT_BLE_NOR_CAPTURE) &&
+      (int32_t)(now - CommBleVibPollAt) >= 0)
+  {
+    CommBleVibPollAt = now + DT_BLE_VIB_POLL_MS;
+    UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
+  }
   DT_CommPoll(now);
+  if (CommBleNorPhase == DT_BLE_NOR_ERASE && !Comm_HasPending()) DT_BleNorPrepare();
+  DT_VibDiagReport();
   APP_ZIGBEE_GatewayProcess();
 
   /* Reassert active-low LED outputs after every wake and keep them tied to
@@ -726,7 +826,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     /* Queue an urgent drain. When Zigbee tasks are already pending, relying
        only on the main-loop poll can leave the 512-word FIFO full. */
     VibFifoIrqPending = 1U;
-    if (ZigbeeVibrationWindowActive != 0U)
+    if (CommBleVibActive || ZigbeeVibrationWindowActive != 0U)
     {
       UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
     }
@@ -735,7 +835,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 
 void QspiNor_ProgramEvent(void)
 {
-  if (ZigbeeVibrationWindowActive != 0U)
+  if (CommBleVibActive || ZigbeeVibrationWindowActive != 0U)
     UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
 }
 
@@ -772,11 +872,15 @@ void Custom_APP_ResumeFromStop2(void)
 void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
 {
   Vibrometer_SpiTxRxCompleteCallback(hspi);
+  if (hspi == &hspi1 && CommBleVibActive)
+    UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
 }
 
 void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
 {
   Vibrometer_SpiErrorCallback(hspi);
+  if (hspi == &hspi1 && CommBleVibActive)
+    UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
 }
 
 uint8_t Custom_APP_ZigbeeBeginSnapshot(uint16_t vibration_rate_hz,
@@ -1309,6 +1413,7 @@ static uint8_t DT_SensorIdToMask(uint8_t sensor_id)
 static void DT_StartVibStream(void)
 {
   HAL_StatusTypeDef status;
+  DT_VibDiagReport();
 
   if (DT_CommReady(1U) == 0U)
   {
@@ -1335,6 +1440,15 @@ static void DT_StartVibStream(void)
     return;
   }
 
+  if (CommStreamMode && CommStreamLink == COMM_LINK_BLE && !CommStoredCapture)
+  {
+    CommBleVibHead = CommBleVibCount = CommBleFifoPending = 0U;
+    CommBleVibIndex = 0U;
+    CommBleSamplingStopped = CommBleSourceDone = CommBleTxWaiting = 0U;
+    CommBleVibPollAt = HAL_GetTick();
+    DT_VibDiagBegin();
+    CommBleVibActive = 1U;
+  }
   Custom_App_Context.VibStreaming = 1U;
   DT_UpdateLowPowerLock();
   Custom_App_Context.TxFlowOn = 1U;
@@ -1356,11 +1470,25 @@ static void DT_StartVibStream(void)
   VibFifoIrqPending = 0U;
   DT_UpdateStatusLeds();
   DT_Log("VIB: stream armed\r\n");
+  if (CommBleVibActive)
+    UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
   UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
 }
 
 static void DT_StopVibStream(void)
 {
+  DT_VibDiagStop(DT_VIB_STOP_EXTERNAL);
+  if (CommBleNorPhase == DT_BLE_NOR_CAPTURE) ZigbeeVibrationStore_Abort();
+  CommBleNorPhase = DT_BLE_NOR_IDLE;
+  if (CommBleVibActive)
+  {
+    CommBleVibActive = 0U;
+    Vibrometer_AbortFifoRead();
+    CommBleFifoPending = CommBleVibCount = 0U;
+    CommBleTxWaiting = 0U;
+    CommDraining = 0U;
+    if (CommFrameCode == COMM_DATA_WAVE) CommFrameLength = 0U;
+  }
   Custom_App_Context.VibStreaming = 0U;
   Custom_App_Context.VibPacketPending = 0U;
   Custom_App_Context.VibPendingLength = 0U;
@@ -1835,7 +1963,11 @@ static void DT_HandleVibCtrl(const uint8_t *payload, uint8_t length)
 
 static void DT_VibDrainTask(void)
 {
-  if (ZigbeeVibrationWindowActive != 0U)
+  if (CommBleVibActive)
+  {
+    DT_BleVibDrain();
+  }
+  else if (ZigbeeVibrationWindowActive != 0U)
   {
     DT_ProcessZigbeeVibration(HAL_GetTick());
   }
@@ -2622,7 +2754,8 @@ static uint16_t DT_CommActiveMask(void)
   if(CommStoredCapture)return CommStoredMask;
   uint16_t mask=Custom_App_Context.SensorStreaming ?
       Comm_MaskFromBle(Custom_App_Context.SensorEnableMask):0U;
-  if(Custom_App_Context.VibStreaming && !CommDraining)mask|=COMM_SENSOR_VIBRATION;
+  if ((Custom_App_Context.VibStreaming && !CommDraining) || CommBleNorPhase == DT_BLE_NOR_ERASE)
+    mask |= COMM_SENSOR_VIBRATION;
   return mask;
 }
 
@@ -2664,6 +2797,8 @@ static void DT_CommQueueStatus(uint8_t status,uint16_t mask)
 
 static void DT_CommStop(uint16_t mask)
 {
+  if ((mask & COMM_SENSOR_VIBRATION) && VibStreamDiag.active && VibStreamDiag.reason == 0U)
+    VibStreamDiag.reason = DT_VIB_STOP_COMMAND;
   uint16_t active=DT_CommActiveMask();
   if((mask & active & COMM_SENSOR_SCALARS) && CommStreamMode) {
     /* Preserve the last available measurements before putting peripherals to sleep. */
@@ -2674,10 +2809,19 @@ static void DT_CommStop(uint16_t mask)
   if(mask & COMM_SENSOR_SCALARS)
     DT_ApplySensorEnableMask(Comm_MaskToBle(active & (uint16_t)~mask));
   if((mask & COMM_SENSOR_VIBRATION) && Custom_App_Context.VibStreaming && !CommDraining) {
-    if(CommStreamMode && Vibrometer_StopSamplingKeepFifo()==HAL_OK) {
+    if (CommBleVibActive)
+    {
+      /* The drain task owns SPI, including stopping the sensor after DMA. */
+      CommDraining = 1U;
+      CommDrainStatus = COMM_STATUS_STOPPED;
+      UTIL_SEQ_SetTask(1U << CFG_TASK_DT_VIB_DRAIN_ID, CFG_SCH_PRIO_0);
+    }
+    else if(CommStreamMode && Vibrometer_StopSamplingKeepFifo()==HAL_OK) {
       CommDraining=1U;CommDrainStatus=COMM_STATUS_STOPPED;
     } else DT_StopVibStream();
   }
+  if ((mask & COMM_SENSOR_VIBRATION) && CommBleNorPhase == DT_BLE_NOR_ERASE)
+    CommBleNorPhase = DT_BLE_NOR_IDLE;
   CommTimedMask&=(uint16_t)~mask;
 }
 
@@ -2736,10 +2880,25 @@ static CommResult DT_CommExecute(const CommRequest *r,uint16_t *active)
   if(r->source.link==COMM_LINK_BLE) {
     if(!Custom_App_Context.IsConnected || !Custom_App_Context.Sensor_status_Notification_Status)
       return COMM_NOT_READY; /* responses and batch metadata use FE81 */
+    if ((added & COMM_SENSOR_VIBRATION) && !APP_ZIGBEE_BleRadioReady())
+      return COMM_BUSY;
     if((added & COMM_SENSOR_SCALARS) && CommBleCapacity<32U)return COMM_NOT_READY;
     if((added & COMM_SENSOR_VIBRATION) &&
        (!Custom_App_Context.Vib_wave_Notification_Status || CommBleCapacity<26U))return COMM_NOT_READY;
   } else if(!APP_ZIGBEE_ProtocolReady() || APP_ZIGBEE_IsPendingAuthorization() || APP_ZIGBEE_IsTransmitting())return COMM_NOT_READY;
+  uint32_t nor_target = 0U;
+  if (r->source.link == COMM_LINK_BLE && (added & COMM_SENSOR_VIBRATION))
+  {
+    uint32_t window = CommWindows[4];
+    if (!window)
+      window = CommFactor == 4U ? DT_BLE_NOR_FOURFOLD_DEFAULT_MS : DT_BLE_NOR_DEFAULT_MS;
+    if (window > DT_BLE_NOR_MAX_MS) return COMM_BAD_VALUE;
+    uint32_t nor_capacity = ZigbeeVibrationStore_BleCapacityPoints();
+    if (!nor_capacity) return COMM_HARDWARE_ERROR;
+    nor_target = (COMM_VIB_RATE_HZ * window + 500U) / 1000U;
+    if ((nor_target + CommFactor - 1U) / CommFactor > nor_capacity)
+      return COMM_BAD_VALUE;
+  }
   if(r->source.link==COMM_LINK_ZIGBEE && (added & COMM_SENSOR_VIBRATION) &&
       CommWindows[4] && CommFactor==1U && !*active) {
     uint32_t window=CommWindows[4];
@@ -2762,7 +2921,14 @@ static CommResult DT_CommExecute(const CommRequest *r,uint16_t *active)
     /* Starting a new waveform establishes its own immutable index/rate. */
     if(*active) {CommBatchId=APP_ZIGBEE_ProtocolNextBatch();CommBatchPending=1U;}
     CommRawIndex=0;CommPhase=0;CommActiveFactor=CommFactor;
-    DT_StartVibStream();
+    if (nor_target)
+    {
+      CommBleNorTarget = nor_target;
+      CommBleNorErased = CommBleNorOffset = 0U;
+      CommBleNorPoints = (nor_target + CommActiveFactor - 1U) / CommActiveFactor;
+      CommBleNorPhase = DT_BLE_NOR_ERASE;
+    }
+    else DT_StartVibStream();
   }
   if(added & COMM_SENSOR_SCALARS)
     DT_ApplySensorEnableMask(Comm_MaskToBle(*active | added));
@@ -2772,7 +2938,8 @@ static CommResult DT_CommExecute(const CommRequest *r,uint16_t *active)
   }
   uint32_t now=HAL_GetTick();
   for(unsigned i=0;i<5;i++)if(added&(1U<<i)) {
-    if(CommWindows[i]) {CommTimedMask|=(uint16_t)(1U<<i);CommDeadlines[i]=now+CommWindows[i];}
+    if (i == 4U && nor_target) CommTimedMask &= (uint16_t)~COMM_SENSOR_VIBRATION;
+    else if(CommWindows[i]) {CommTimedMask|=(uint16_t)(1U<<i);CommDeadlines[i]=now+CommWindows[i];}
     else CommTimedMask&=(uint16_t)~(1U<<i);
   }
   *active=actual;DT_CommQueueStatus(COMM_STATUS_SAMPLING,added);
@@ -2803,11 +2970,14 @@ static void DT_CommPoll(uint32_t now)
   for(unsigned i=0;i<5;i++)if((CommTimedMask&(1U<<i)) && (int32_t)(now-CommDeadlines[i])>=0)
     expired|=(uint16_t)(1U<<i);
   if(expired) {
+    if ((expired & COMM_SENSOR_VIBRATION) && VibStreamDiag.active)
+      VibStreamDiag.reason = DT_VIB_STOP_WINDOW;
     DT_CommStop(expired);
     if((expired & COMM_SENSOR_VIBRATION) && CommDraining)CommDrainStatus=COMM_STATUS_COMPLETE;
     DT_CommQueueStatus(COMM_STATUS_COMPLETE,expired & (uint16_t)~(CommDraining?COMM_SENSOR_VIBRATION:0U));
   }
   if(!DT_CommReady(0U) && DT_CommActiveMask()) {
+    DT_VibDiagStop(DT_VIB_STOP_CHANNEL);
     DT_CommStop(COMM_SENSOR_ALL);DT_StopVibStream();CommDraining=0;CommFrameLength=0;
     DT_CommQueueStatus(COMM_STATUS_FAULT,COMM_SENSOR_ALL);
   }
@@ -2837,10 +3007,465 @@ static void DT_CommCollectScalars(CommScalars *values)
   }
 }
 
+
+/* Counters are accumulated in RAM. UART output is deferred until streaming stops. */
+static uint32_t DT_VibDiagStamp(void)
+{
+  return VibStreamDiag.clock_hz != 0U ? DWT->CYCCNT : 0U;
+}
+
+static void DT_VibDiagBegin(void)
+{
+  memset(&VibStreamDiag, 0, sizeof(VibStreamDiag));
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  if ((DWT->CTRL & DWT_CTRL_NOCYCCNT_Msk) == 0U)
+  {
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) != 0U)
+      VibStreamDiag.clock_hz = SystemCoreClock;
+  }
+  VibStreamDiag.active = 1U;
+  VibStreamDiag.start_ms = HAL_GetTick();
+  VibStreamDiag.last_task_ms = VibStreamDiag.last_check_ms =
+      VibStreamDiag.last_read_ms = VibStreamDiag.start_ms;
+  VibStreamDiag.batch = CommBatchId;
+  VibStreamDiag.factor = CommActiveFactor;
+  VibStreamDiag.capacity = CommBleCapacity;
+  VibStreamDiag.packet_min = UINT16_MAX;
+  VibStreamDiag.nor_capture = CommBleNorPhase == DT_BLE_NOR_CAPTURE;
+  if (VibStreamDiag.nor_capture) VibStreamDiag.nor_erase_bytes = CommBleNorErased;
+}
+
+static void DT_VibDiagStop(uint8_t reason)
+{
+  if (VibStreamDiag.active == 0U) return;
+  if (reason != DT_VIB_STOP_EXTERNAL || VibStreamDiag.reason == 0U)
+    VibStreamDiag.reason = reason;
+  uint32_t stopped_ms = HAL_GetTick();
+  uint32_t read_gap = stopped_ms - VibStreamDiag.last_read_ms;
+  if (!CommBleSourceDone && read_gap > VibStreamDiag.read_gap_ms)
+    VibStreamDiag.read_gap_ms = read_gap;
+  VibStreamDiag.elapsed_ms = stopped_ms - VibStreamDiag.start_ms;
+  VibStreamDiag.raw_index = CommRawIndex;
+  VibStreamDiag.active = 0U;
+  VibStreamDiag.report_pending = 1U;
+}
+
+static uint32_t DT_VibDiagUs(uint64_t cycles)
+{
+  if (VibStreamDiag.clock_hz == 0U) return 0U;
+  uint64_t us = cycles * 1000000U / VibStreamDiag.clock_hz;
+  return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+}
+
+static void DT_VibDiagReport(void)
+{
+  static const char *const reasons[] = {
+    "none", "stop_command", "window_complete", "fifo_overrun",
+    "fifo_status_error", "fifo_data_error", "send_error", "channel_not_ready",
+    "disconnect", "notify_disabled", "index_limit", "external_stop", "ram_queue_full", "nor_io_error"
+  };
+  char line[208];
+  if (VibStreamDiag.report_pending == 0U || VibStreamDiag.active != 0U ||
+      Custom_App_Context.VibStreaming != 0U) return;
+  VibStreamDiag.report_pending = 0U;
+  unsigned reason = VibStreamDiag.reason;
+  unsigned status = (reason == DT_VIB_STOP_FIFO_OVERRUN || reason == DT_VIB_STOP_QUEUE_FULL) ? COMM_STATUS_OVERFLOW :
+      ((reason >= DT_VIB_STOP_STATUS_ERROR && reason <= DT_VIB_STOP_CHANNEL) ||
+       reason == DT_VIB_STOP_NOR) ? COMM_STATUS_FAULT :
+      (reason == DT_VIB_STOP_WINDOW || reason == DT_VIB_STOP_INDEX) ? COMM_STATUS_COMPLETE : 0U;
+  const char *name = reason < sizeof(reasons) / sizeof(reasons[0]) ? reasons[reason] : "unknown";
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT: path=%s stop=%s status=%u batch=%lu factor=%u capacity=%u elapsed_ms=%lu raw_index=%lu raw_read=%lu\r\n",
+      VibStreamDiag.nor_capture ? "ble-nor" : "ble-stream", name, status,
+      (unsigned long)VibStreamDiag.batch, VibStreamDiag.factor, VibStreamDiag.capacity,
+      (unsigned long)VibStreamDiag.elapsed_ms, (unsigned long)VibStreamDiag.raw_index,
+      (unsigned long)VibStreamDiag.raw_read);
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-FIFO: checks=%lu peak=%u last=%u flags=0x%02X check_gap_ms=%lu read_gap_ms=%lu read_max=%u status_err=%lu data_err=%lu\r\n",
+      (unsigned long)VibStreamDiag.fifo_checks, VibStreamDiag.fifo_peak,
+      VibStreamDiag.fifo_last, VibStreamDiag.fifo_flags,
+      (unsigned long)VibStreamDiag.check_gap_ms, (unsigned long)VibStreamDiag.read_gap_ms,
+      VibStreamDiag.read_max, (unsigned long)VibStreamDiag.status_errors,
+      (unsigned long)VibStreamDiag.data_errors);
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-SCHED: calls=%lu retry_skip=%lu held_frame=%lu task_gap_ms=%lu pending_peak=%u pending_ms=%lu ram_ring=%u queue_peak=%u\r\n",
+      (unsigned long)VibStreamDiag.task_calls, (unsigned long)VibStreamDiag.retry_skip,
+      (unsigned long)VibStreamDiag.held_frame_calls, (unsigned long)VibStreamDiag.task_gap_ms,
+      VibStreamDiag.pending_peak, (unsigned long)VibStreamDiag.pending_max_ms,
+      DT_BLE_VIB_QUEUE_POINTS, VibStreamDiag.queue_peak);
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-BLE: packets=%lu samples=%lu xyz_bytes=%lu busy=%lu errors=%lu last_result=%u\r\n",
+      (unsigned long)VibStreamDiag.packets, (unsigned long)VibStreamDiag.samples,
+      (unsigned long)(VibStreamDiag.samples * 6U), (unsigned long)VibStreamDiag.busy,
+      (unsigned long)VibStreamDiag.send_errors, VibStreamDiag.last_result);
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-PKTS: min=%u max=%u full=%lu short=%lu points_1_8=%lu points_9_16=%lu points_17_plus=%lu\r\n",
+      VibStreamDiag.packets != 0U ? VibStreamDiag.packet_min : 0U, VibStreamDiag.packet_max,
+      (unsigned long)VibStreamDiag.full_packets, (unsigned long)VibStreamDiag.short_packets,
+      (unsigned long)VibStreamDiag.points_1_8, (unsigned long)VibStreamDiag.points_9_16,
+      (unsigned long)VibStreamDiag.points_17_plus);
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-SPI-US: hz=%lu status_total=%lu status_max=%lu read_total=%lu read_max=%lu\r\n",
+      (unsigned long)VibStreamDiag.clock_hz,
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.status_cycles),
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.status_max_cycles),
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.read_cycles),
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.read_max_cycles));
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-TX-US: pack_total=%lu pack_max=%lu submit_total=%lu submit_max=%lu\r\n",
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.pack_cycles),
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.pack_max_cycles),
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.submit_cycles),
+      (unsigned long)DT_VibDiagUs(VibStreamDiag.submit_max_cycles));
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-CONN: events=%lu fe91_done=%lu in_windows=%lu tail=%lu max=%lu pool_events=%lu pool_gap_ms=%lu pool_max_buffers=%u\r\n",
+      (unsigned long)VibStreamDiag.conn_events, (unsigned long)VibStreamDiag.notify_complete,
+      (unsigned long)VibStreamDiag.conn_complete, (unsigned long)VibStreamDiag.window_complete,
+      (unsigned long)VibStreamDiag.conn_max, (unsigned long)VibStreamDiag.pool_events,
+      (unsigned long)VibStreamDiag.pool_gap_ms, VibStreamDiag.pool_max_buffers);
+  DT_Log(line);
+  (void)snprintf(line, sizeof(line),
+      "VIB-RT-CONN-HIST: n0=%lu n1=%lu n2=%lu n3=%lu n4=%lu n5=%lu n6=%lu n7=%lu n8plus=%lu\r\n",
+      (unsigned long)VibStreamDiag.completed_hist[0], (unsigned long)VibStreamDiag.completed_hist[1],
+      (unsigned long)VibStreamDiag.completed_hist[2], (unsigned long)VibStreamDiag.completed_hist[3],
+      (unsigned long)VibStreamDiag.completed_hist[4], (unsigned long)VibStreamDiag.completed_hist[5],
+      (unsigned long)VibStreamDiag.completed_hist[6], (unsigned long)VibStreamDiag.completed_hist[7],
+      (unsigned long)VibStreamDiag.completed_hist[8]);
+  DT_Log(line);
+  uint32_t count = VibStreamDiag.conn_events < 16U ? VibStreamDiag.conn_events : 16U;
+  uint32_t first = VibStreamDiag.conn_events - count;
+  int used = snprintf(line, sizeof(line), "VIB-RT-CONN-LAST: first=%lu counts=",
+                      (unsigned long)(count ? first + 1U : 0U));
+  for (uint32_t i = 0U; i < count && used >= 0 && (size_t)used < sizeof(line) - 12U; ++i)
+  {
+    int written = snprintf(line + used, sizeof(line) - (size_t)used, "%s%lu",
+        i ? "," : "", (unsigned long)VibStreamDiag.completed_recent[(first + i) % 16U]);
+    if (written < 0) break;
+    used += written;
+  }
+  if (used >= 0 && (size_t)used < sizeof(line) - 2U)
+  {
+    memcpy(line + used, "\r\n", 3U);
+    DT_Log(line);
+  }
+  if (VibStreamDiag.nor_capture)
+  {
+    (void)snprintf(line, sizeof(line),
+        "VIB-NOR-BLE: erase_bytes=%lu committed_bytes=%lu live_packets=%lu live_samples=%lu capture_ms=%lu tail_send_ms=%lu\r\n",
+        (unsigned long)VibStreamDiag.nor_erase_bytes, (unsigned long)VibStreamDiag.nor_bytes,
+        (unsigned long)VibStreamDiag.nor_live_packets, (unsigned long)VibStreamDiag.nor_live_samples,
+        (unsigned long)VibStreamDiag.nor_capture_ms,
+        (unsigned long)(VibStreamDiag.nor_capture_ms ?
+            VibStreamDiag.elapsed_ms - VibStreamDiag.nor_capture_ms : 0U));
+    DT_Log(line);
+  }
+}
+
+
+static void DT_BleVibFail(uint8_t reason, uint8_t status)
+{
+  DT_VibDiagStop(reason);
+  DT_StopVibStream();
+  CommTimedMask &= (uint16_t)~COMM_SENSOR_VIBRATION;
+  DT_CommQueueStatus(status, COMM_SENSOR_VIBRATION);
+  UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
+}
+
+static void DT_BleNorPrepare(void)
+{
+  /* The START reply is queued first. Erase one sector per process pass,
+     before the accelerometer starts and outside HCI command processing. */
+  if (CommBleNorErased < CommBleNorPoints * 6U)
+  {
+    if (ZigbeeVibrationStore_BleEraseSector(CommBleNorErased) != HAL_OK)
+    {
+      DT_Log("VIB-NOR-BLE: sector erase failed\r\n");
+      DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+      return;
+    }
+    CommBleNorErased += QSPI_NOR_SECTOR_SIZE;
+    return;
+  }
+  if (ZigbeeVibrationStore_BleBegin(CommBleNorPoints) != HAL_OK)
+  {
+    DT_Log("VIB-NOR-BLE: cache unavailable\r\n");
+    DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+    return;
+  }
+  CommBleNorCommitted = 0U;
+  CommBleNorPrefetched = 0U;
+  CommBleNorPhase = DT_BLE_NOR_CAPTURE;
+  DT_StartVibStream();
+  if (!CommBleVibActive) DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+}
+
+static uint8_t DT_BleNorOffsetInRam(void)
+{
+  /* In NOR mode only the writer consumes the ring. Its slots retain the
+     latest points until overwritten, even after they become durable. */
+  uint32_t produced = (CommRawIndex + CommActiveFactor - 1U) / CommActiveFactor;
+  return produced - CommBleNorOffset <= DT_BLE_VIB_QUEUE_POINTS;
+}
+
+static void DT_BleNorWrite(void)
+{
+  HAL_StatusTypeDef status = ZigbeeVibrationStore_BlePollPage(&CommBleNorCommitted);
+  if (status == HAL_ERROR)
+  {
+    DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+    return;
+  }
+  uint32_t available = CommBleNorCommitted - CommBleNorOffset;
+  if (status == HAL_OK)
+  {
+    /* If BLE fell behind the RAM ring, read one frame between page programs.
+       Skip the read while BLE is in retry backoff to prioritize NOR writes. */
+    unsigned max_points = CommBleCapacity > COMM_HEADER_SIZE + COMM_WAVE_PREFIX_SIZE ?
+        (CommBleCapacity - COMM_HEADER_SIZE - COMM_WAVE_PREFIX_SIZE) / 6U : 0U;
+    if (max_points && available >= max_points &&
+        max_points <= sizeof(CommBleNorReadAhead) / sizeof(CommBleNorReadAhead[0]) &&
+        CommBleNorPrefetched < max_points && !DT_BleNorOffsetInRam() &&
+        (int32_t)(HAL_GetTick() - CommRetryAt) >= 0)
+    {
+      status = ZigbeeVibrationStore_BleRead(CommBleNorOffset, (uint16_t)max_points,
+          (uint8_t *)CommBleNorReadAhead);
+      if (status != HAL_OK)
+      {
+        DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+        return;
+      }
+      CommBleNorPrefetched = (uint16_t)max_points;
+    }
+    if (ZigbeeVibrationStore_Service(0U) == HAL_ERROR)
+    {
+      DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+      return;
+    }
+  }
+  if (available && (int32_t)(HAL_GetTick() - CommRetryAt) >= 0)
+    UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
+
+  while (CommBleVibCount)
+  {
+    uint16_t points = ZigbeeVibrationStore_AsyncCapacity();
+    if (!points) break;
+    if (points > CommBleVibCount) points = CommBleVibCount;
+    if (points > DT_BLE_VIB_QUEUE_POINTS - CommBleVibHead)
+      points = DT_BLE_VIB_QUEUE_POINTS - CommBleVibHead;
+    if (ZigbeeVibrationStore_AppendAsync(&CommBleVibQueue[CommBleVibHead], points) != HAL_OK)
+    {
+      DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+      return;
+    }
+    CommBleVibHead = (CommBleVibHead + points) % DT_BLE_VIB_QUEUE_POINTS;
+    CommBleVibCount -= points;
+  }
+  if (!CommBleSourceDone || CommBleVibCount) return;
+  status = ZigbeeVibrationStore_Service(1U);
+  if (status == HAL_BUSY) return;
+  if (status != HAL_OK || ZigbeeVibrationStore_BleFinish() != HAL_OK)
+  {
+    DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+    return;
+  }
+  CommBleNorPoints = ZigbeeVibrationStore_SampleCount();
+  CommBleNorCommitted = CommBleNorPoints;
+  CommBleNorPrefetched = 0U;
+  CommBleNorPhase = DT_BLE_NOR_REPLAY;
+  VibStreamDiag.nor_bytes = CommBleNorPoints * 6U;
+  VibStreamDiag.nor_capture_ms = HAL_GetTick() - VibStreamDiag.start_ms;
+  UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
+}
+
+static void DT_BleVibDrain(void)
+{
+  if (!CommBleVibActive) return;
+  if (CommBleNorPhase == DT_BLE_NOR_CAPTURE)
+  {
+    /* Allow headroom for ODR tolerance and scheduling, but fail a stalled
+       capture rather than leave the app waiting for a batch indefinitely. */
+    uint32_t limit_ms = CommBleNorTarget * 1000U / COMM_VIB_RATE_HZ + 1000U;
+    if (!CommBleSourceDone && HAL_GetTick() - VibStreamDiag.start_ms > limit_ms)
+    {
+      VibStreamDiag.data_errors++;
+      DT_BleVibFail(DT_VIB_STOP_DATA_ERROR, COMM_STATUS_FAULT);
+      return;
+    }
+    DT_BleNorWrite();
+  }
+  if (!CommBleVibActive || CommBleSourceDone) return;
+
+  if (CommBleFifoPending)
+  {
+    uint16_t raw = CommBleFifoPending;
+    HAL_StatusTypeDef status = Vibrometer_ReadFifoDataAsync(VibFifoRawBuffer,
+        raw * DT_VIB_FIFO_WORD_SIZE);
+    if (status == HAL_BUSY) return;
+    CommBleFifoPending = 0U;
+    uint32_t elapsed = DT_VibDiagStamp() - CommBleDmaStamp;
+    VibStreamDiag.read_cycles += elapsed;
+    if (elapsed > VibStreamDiag.read_max_cycles) VibStreamDiag.read_max_cycles = elapsed;
+    if (status != HAL_OK)
+    {
+      VibStreamDiag.data_errors++;
+      DT_BleVibFail(DT_VIB_STOP_DATA_ERROR, COMM_STATUS_FAULT);
+      return;
+    }
+
+    uint32_t now = HAL_GetTick();
+    uint32_t gap = now - VibStreamDiag.last_read_ms;
+    if (gap > VibStreamDiag.read_gap_ms) VibStreamDiag.read_gap_ms = gap;
+    VibStreamDiag.last_read_ms = now;
+    VibStreamDiag.raw_read += raw;
+    if (raw > VibStreamDiag.read_max) VibStreamDiag.read_max = raw;
+
+    uint32_t started = DT_VibDiagStamp();
+    for (uint16_t i = 0; i < raw; ++i)
+    {
+      if (CommPhase == 0U)
+      {
+        if (CommBleVibCount == DT_BLE_VIB_QUEUE_POINTS)
+        {
+          VibStreamDiag.queue_peak = CommBleVibCount;
+          DT_BleVibFail(DT_VIB_STOP_QUEUE_FULL, COMM_STATUS_OVERFLOW);
+          return;
+        }
+        if (CommBleVibCount == 0U) CommBleVibIndex = CommRawIndex;
+        unsigned slot = (CommBleVibHead + CommBleVibCount) % DT_BLE_VIB_QUEUE_POINTS;
+        const uint8_t *xyz = VibFifoRawBuffer + i * DT_VIB_FIFO_WORD_SIZE + 1U;
+        for (unsigned axis = 0; axis < 3U; ++axis)
+          CommBleVibQueue[slot][axis] = (int16_t)Comm_ReadU16(xyz + axis * 2U);
+        ++CommBleVibCount;
+      }
+      if (++CommPhase == CommActiveFactor) CommPhase = 0U;
+      ++CommRawIndex;
+    }
+    elapsed = DT_VibDiagStamp() - started;
+    VibStreamDiag.pack_cycles += elapsed;
+    if (elapsed > VibStreamDiag.pack_max_cycles) VibStreamDiag.pack_max_cycles = elapsed;
+    if (CommBleVibCount > VibStreamDiag.queue_peak) VibStreamDiag.queue_peak = CommBleVibCount;
+    if (CommBleNorPhase == DT_BLE_NOR_CAPTURE)
+    {
+      DT_BleNorWrite();
+      if (!CommBleVibActive) return;
+      if (CommRawIndex >= CommBleNorTarget && !CommDraining)
+      {
+        CommDraining = 1U;
+        CommDrainStatus = COMM_STATUS_COMPLETE;
+        VibStreamDiag.reason = DT_VIB_STOP_WINDOW;
+      }
+    }
+    else if ((int32_t)(now - CommRetryAt) >= 0)
+      UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
+  }
+
+  if (CommDraining && !CommBleSamplingStopped)
+  {
+    if (Vibrometer_StopSamplingKeepFifo() != HAL_OK)
+    {
+      VibStreamDiag.data_errors++;
+      DT_BleVibFail(DT_VIB_STOP_DATA_ERROR, COMM_STATUS_FAULT);
+      return;
+    }
+    CommBleSamplingStopped = 1U;
+  }
+
+  if (CommBleNorPhase == DT_BLE_NOR_CAPTURE && CommRawIndex >= CommBleNorTarget)
+  {
+    CommBleSourceDone = 1U;
+    DT_BleNorWrite();
+    return;
+  }
+
+  uint16_t raw = 0U;
+  uint8_t flags = 0U;
+  uint32_t now = HAL_GetTick();
+  uint32_t started = DT_VibDiagStamp();
+  HAL_StatusTypeDef status = Vibrometer_ReadFifoStatus(&raw, &flags);
+  uint32_t elapsed = DT_VibDiagStamp() - started;
+  uint32_t gap = now - VibStreamDiag.last_check_ms;
+  VibStreamDiag.last_check_ms = now;
+  if (gap > VibStreamDiag.check_gap_ms) VibStreamDiag.check_gap_ms = gap;
+  VibStreamDiag.fifo_checks++;
+  VibStreamDiag.status_cycles += elapsed;
+  if (elapsed > VibStreamDiag.status_max_cycles) VibStreamDiag.status_max_cycles = elapsed;
+  VibStreamDiag.fifo_last = raw;
+  VibStreamDiag.fifo_flags = flags;
+  if (raw > VibStreamDiag.fifo_peak) VibStreamDiag.fifo_peak = raw;
+  if (status != HAL_OK)
+  {
+    VibStreamDiag.status_errors++;
+    DT_BleVibFail(DT_VIB_STOP_STATUS_ERROR, COMM_STATUS_FAULT);
+    return;
+  }
+  if (flags & VIBROMETER_FIFO_OVERRUN_FLAG)
+  {
+    DT_BleVibFail(DT_VIB_STOP_FIFO_OVERRUN, COMM_STATUS_OVERFLOW);
+    return;
+  }
+  if (CommBleSamplingStopped && !raw)
+  {
+    CommBleSourceDone = 1U;
+    if (CommBleNorPhase == DT_BLE_NOR_CAPTURE) DT_BleNorWrite();
+    else UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
+    return;
+  }
+  if (!CommBleSamplingStopped && raw < DT_BLE_VIB_BURST_THRESHOLD) return;
+  if (raw > VIBROMETER_FIFO_DMA_MAX_BYTES / DT_VIB_FIFO_WORD_SIZE)
+    raw = VIBROMETER_FIFO_DMA_MAX_BYTES / DT_VIB_FIFO_WORD_SIZE;
+  if (CommBleNorPhase == DT_BLE_NOR_CAPTURE && raw > CommBleNorTarget - CommRawIndex)
+    raw = (uint16_t)(CommBleNorTarget - CommRawIndex);
+  if (CommRawIndex > UINT32_MAX - raw)
+  {
+    if (Vibrometer_StopSamplingKeepFifo() != HAL_OK)
+    {
+      VibStreamDiag.data_errors++;
+      DT_BleVibFail(DT_VIB_STOP_DATA_ERROR, COMM_STATUS_FAULT);
+      return;
+    }
+    CommDraining = CommBleSamplingStopped = CommBleSourceDone = 1U;
+    CommDrainStatus = COMM_STATUS_COMPLETE;
+    VibStreamDiag.reason = DT_VIB_STOP_INDEX;
+    UTIL_SEQ_SetTask(1U << CFG_TASK_DT_SEND_ID, CFG_SCH_PRIO_1);
+    return;
+  }
+  CommBleFifoPending = raw;
+  CommBleDmaStamp = DT_VibDiagStamp();
+  if (Vibrometer_ReadFifoDataAsync(VibFifoRawBuffer, raw * DT_VIB_FIFO_WORD_SIZE) != HAL_BUSY)
+  {
+    VibStreamDiag.data_errors++;
+    DT_BleVibFail(DT_VIB_STOP_DATA_ERROR, COMM_STATUS_FAULT);
+  }
+}
+
 static void DT_CommSendTask(void)
 {
   uint32_t now=HAL_GetTick();
-  if((int32_t)(now-CommRetryAt)<0)return;
+  if (VibStreamDiag.active)
+  {
+    uint32_t gap = now - VibStreamDiag.last_task_ms;
+    VibStreamDiag.task_calls++;
+    if (gap > VibStreamDiag.task_gap_ms) VibStreamDiag.task_gap_ms = gap;
+    VibStreamDiag.last_task_ms = now;
+    if (CommFrameLength && CommFrameCode == COMM_DATA_WAVE)
+    {
+      uint32_t age = now - VibStreamDiag.frame_started_ms;
+      VibStreamDiag.held_frame_calls++;
+      if (age > VibStreamDiag.pending_max_ms) VibStreamDiag.pending_max_ms = age;
+    }
+  }
+  if((int32_t)(now-CommRetryAt)<0) {
+    if (VibStreamDiag.active) VibStreamDiag.retry_skip++;
+    return;
+  }
   CommRetryAt=now+1U;
   CommResult result;
   /* A batch description must precede every waveform. Retain it on congestion. */
@@ -2872,13 +3497,101 @@ static void DT_CommSendTask(void)
     Custom_App_Context.SensorSendPending=0;
     Custom_App_Context.SensorAudioReportedMask|=Comm_MaskToBle(values.valid_mask)&6U;
   }
-  if(!CommFrameLength && Custom_App_Context.VibStreaming) {
+  if (!CommFrameLength && CommBleVibActive)
+  {
+    const unsigned max_points = (capacity - COMM_HEADER_SIZE - COMM_WAVE_PREFIX_SIZE) / 6U;
+    if (capacity < COMM_HEADER_SIZE + COMM_WAVE_PREFIX_SIZE + 6U ||
+        max_points > sizeof(CommSamples) / sizeof(CommSamples[0])) return;
+    const uint8_t live_nor = CommBleNorPhase == DT_BLE_NOR_CAPTURE;
+    const uint8_t replay = CommBleNorPhase == DT_BLE_NOR_REPLAY;
+    const uint8_t from_nor_batch = live_nor || replay;
+    uint32_t available = from_nor_batch ?
+        CommBleNorCommitted - CommBleNorOffset : CommBleVibCount;
+    if (!live_nor && CommBleSourceDone && !available)
+    {
+      uint8_t status = CommDrainStatus;
+      DT_StopVibStream();
+      DT_CommQueueStatus(status, COMM_SENSOR_VIBRATION);
+      return;
+    }
+    if (!available || ((live_nor || !CommBleSourceDone) && available < max_points)) return;
+    uint16_t points = (uint16_t)(available < max_points ? available : max_points);
+    uint32_t started = DT_VibDiagStamp();
+    if (replay)
+    {
+      if (ZigbeeVibrationStore_BleRead(CommBleNorOffset, points, (uint8_t *)CommSamples) != HAL_OK)
+      {
+        DT_BleVibFail(DT_VIB_STOP_NOR, COMM_STATUS_FAULT);
+        return;
+      }
+    }
+    else if (live_nor && CommBleNorPrefetched >= points)
+    {
+      memcpy(CommSamples, CommBleNorReadAhead, points * sizeof(CommSamples[0]));
+    }
+    else
+    {
+      if (live_nor && !DT_BleNorOffsetInRam()) return;
+      uint32_t first = live_nor ? CommBleNorOffset : CommBleVibHead;
+      for (uint16_t i = 0; i < points; ++i)
+      {
+        unsigned slot = (first + i) % DT_BLE_VIB_QUEUE_POINTS;
+        memcpy(CommSamples[i], CommBleVibQueue[slot], sizeof(CommSamples[i]));
+      }
+    }
+    uint16_t bytes = Comm_EncodeWave(CommFrame + COMM_HEADER_SIZE,
+        sizeof(CommFrame) - COMM_HEADER_SIZE, CommBatchId,
+        from_nor_batch ? CommBleNorOffset * CommActiveFactor : CommBleVibIndex, CommSamples, points);
+    CommFrameCode = COMM_DATA_WAVE;
+    CommFrameLength = Comm_EncodeFrame(CommFrame, sizeof(CommFrame), COMM_KIND_DATA,
+        CommFrameCode, Custom_App_Context.VibSeq++, CommFrame + COMM_HEADER_SIZE, bytes);
+    if (!CommFrameLength)
+    {
+      DT_BleVibFail(DT_VIB_STOP_SEND_ERROR, COMM_STATUS_FAULT);
+      return;
+    }
+    if (from_nor_batch)
+    {
+      CommBleNorOffset += points;
+      CommBleNorPrefetched = 0U;
+    }
+    else
+    {
+      CommBleVibHead = (CommBleVibHead + points) % DT_BLE_VIB_QUEUE_POINTS;
+      CommBleVibCount -= points;
+      CommBleVibIndex += (uint32_t)points * CommActiveFactor;
+    }
+    uint32_t elapsed = DT_VibDiagStamp() - started;
+    VibStreamDiag.pack_cycles += elapsed;
+    if (elapsed > VibStreamDiag.pack_max_cycles) VibStreamDiag.pack_max_cycles = elapsed;
+    VibStreamDiag.frame_started_ms = HAL_GetTick();
+    if (CommFrameLength > VibStreamDiag.pending_peak) VibStreamDiag.pending_peak = CommFrameLength;
+  }
+  else if(!CommFrameLength && Custom_App_Context.VibStreaming) {
     uint16_t fifo_count=0;uint8_t flags=0;
-    if(Vibrometer_ReadFifoStatus(&fifo_count,&flags)!=HAL_OK) {
+    uint32_t measured_at = DT_VibDiagStamp();
+    HAL_StatusTypeDef fifo_status = Vibrometer_ReadFifoStatus(&fifo_count, &flags);
+    if (VibStreamDiag.active)
+    {
+      uint32_t elapsed = DT_VibDiagStamp() - measured_at;
+      uint32_t gap = now - VibStreamDiag.last_check_ms;
+      VibStreamDiag.status_cycles += elapsed;
+      if (elapsed > VibStreamDiag.status_max_cycles) VibStreamDiag.status_max_cycles = elapsed;
+      VibStreamDiag.fifo_checks++;
+      if (gap > VibStreamDiag.check_gap_ms) VibStreamDiag.check_gap_ms = gap;
+      VibStreamDiag.last_check_ms = now;
+      VibStreamDiag.fifo_last = fifo_count;
+      VibStreamDiag.fifo_flags = flags;
+      if (fifo_count > VibStreamDiag.fifo_peak) VibStreamDiag.fifo_peak = fifo_count;
+    }
+    if(fifo_status!=HAL_OK) {
+      if (VibStreamDiag.active) VibStreamDiag.status_errors++;
+      DT_VibDiagStop(DT_VIB_STOP_STATUS_ERROR);
       DT_StopVibStream();CommDraining=0;CommTimedMask&=(uint16_t)~COMM_SENSOR_VIBRATION;
       DT_CommQueueStatus(COMM_STATUS_FAULT,COMM_SENSOR_VIBRATION);return;
     }
     if(flags & VIBROMETER_FIFO_OVERRUN_FLAG) {
+      DT_VibDiagStop(DT_VIB_STOP_FIFO_OVERRUN);
       /* Never invent sample indices across lost hardware samples, and never
        * silently change the decimation factor to hide a slow receiver. */
       DT_StopVibStream();CommDraining=0;CommTimedMask&=(uint16_t)~COMM_SENSOR_VIBRATION;
@@ -2897,13 +3610,34 @@ static void DT_CommSendTask(void)
       return;
     }
     if(CommRawIndex>UINT32_MAX-raw) {
+      DT_VibDiagStop(DT_VIB_STOP_INDEX);
       DT_StopVibStream();CommDraining=0;CommTimedMask&=(uint16_t)~COMM_SENSOR_VIBRATION;
       DT_CommQueueStatus(COMM_STATUS_COMPLETE,COMM_SENSOR_VIBRATION);return;
     }
-    if(Vibrometer_ReadFifoData(VibFifoRawBuffer,(uint16_t)(raw*7U))!=HAL_OK) {
+    measured_at = DT_VibDiagStamp();
+    HAL_StatusTypeDef read_status = Vibrometer_ReadFifoData(VibFifoRawBuffer, (uint16_t)(raw * 7U));
+    if (VibStreamDiag.active)
+    {
+      uint32_t elapsed = DT_VibDiagStamp() - measured_at;
+      uint32_t read_ms = HAL_GetTick();
+      uint32_t gap = read_ms - VibStreamDiag.last_read_ms;
+      VibStreamDiag.read_cycles += elapsed;
+      if (elapsed > VibStreamDiag.read_max_cycles) VibStreamDiag.read_max_cycles = elapsed;
+      if (gap > VibStreamDiag.read_gap_ms) VibStreamDiag.read_gap_ms = gap;
+      if (read_status == HAL_OK)
+      {
+        VibStreamDiag.last_read_ms = read_ms;
+        VibStreamDiag.raw_read += raw;
+        if (raw > VibStreamDiag.read_max) VibStreamDiag.read_max = raw;
+      }
+    }
+    if(read_status!=HAL_OK) {
+      if (VibStreamDiag.active) VibStreamDiag.data_errors++;
+      DT_VibDiagStop(DT_VIB_STOP_DATA_ERROR);
       DT_StopVibStream();CommDraining=0;CommTimedMask&=(uint16_t)~COMM_SENSOR_VIBRATION;
       DT_CommQueueStatus(COMM_STATUS_FAULT,COMM_SENSOR_VIBRATION);return;
     }
+    measured_at = DT_VibDiagStamp();
     uint16_t points=0;uint32_t first=CommRawIndex;
     for(unsigned i=0;i<raw;i++) {
       if(!CommPhase) {
@@ -2919,17 +3653,62 @@ static void DT_CommSendTask(void)
     CommFrameCode=COMM_DATA_WAVE;
     CommFrameLength=Comm_EncodeFrame(CommFrame,sizeof(CommFrame),COMM_KIND_DATA,CommFrameCode,
         Custom_App_Context.VibSeq++,CommFrame+COMM_HEADER_SIZE,n);
+    if (VibStreamDiag.active)
+    {
+      uint32_t elapsed = DT_VibDiagStamp() - measured_at;
+      VibStreamDiag.pack_cycles += elapsed;
+      if (elapsed > VibStreamDiag.pack_max_cycles) VibStreamDiag.pack_max_cycles = elapsed;
+      VibStreamDiag.frame_started_ms = HAL_GetTick();
+      if (CommFrameLength > VibStreamDiag.pending_peak) VibStreamDiag.pending_peak = CommFrameLength;
+    }
   }
   if(!CommFrameLength)return;
+  uint32_t submit_started = DT_VibDiagStamp();
+  uint8_t sending_live = CommBleNorPhase == DT_BLE_NOR_CAPTURE && !CommBleSamplingStopped;
   result=Comm_SendFrame(CommStreamLink,CommFrame,CommFrameLength);
+  if (VibStreamDiag.active && CommFrameCode == COMM_DATA_WAVE)
+  {
+    uint32_t elapsed = DT_VibDiagStamp() - submit_started;
+    uint32_t age = HAL_GetTick() - VibStreamDiag.frame_started_ms;
+    VibStreamDiag.submit_cycles += elapsed;
+    if (elapsed > VibStreamDiag.submit_max_cycles) VibStreamDiag.submit_max_cycles = elapsed;
+    if (age > VibStreamDiag.pending_max_ms) VibStreamDiag.pending_max_ms = age;
+    VibStreamDiag.last_result = (uint8_t)result;
+    if (result == COMM_OK)
+    {
+      uint16_t points = Comm_ReadU16(CommFrame + COMM_HEADER_SIZE + 8U);
+      VibStreamDiag.packets++;
+      VibStreamDiag.samples += points;
+      if (sending_live)
+      {
+        VibStreamDiag.nor_live_packets++;
+        VibStreamDiag.nor_live_samples += points;
+      }
+      if (points < VibStreamDiag.packet_min) VibStreamDiag.packet_min = points;
+      if (points > VibStreamDiag.packet_max) VibStreamDiag.packet_max = points;
+      if (points < (capacity - COMM_HEADER_SIZE - COMM_WAVE_PREFIX_SIZE) / 6U)
+        VibStreamDiag.short_packets++;
+      else VibStreamDiag.full_packets++;
+      if (points <= 8U) VibStreamDiag.points_1_8++;
+      else if (points <= 16U) VibStreamDiag.points_9_16++;
+      else VibStreamDiag.points_17_plus++;
+    }
+    else if (result == COMM_BUSY) VibStreamDiag.busy++;
+    else VibStreamDiag.send_errors++;
+  }
   if(result==COMM_OK) {
+    CommBleTxWaiting=0U;
     CommFrameLength=0;
     /* Drain promptly while stack buffers allow it; other sequencer tasks run
      * between packets. BUSY retains the exact bytes and raw point indices. */
     CommRetryAt=now;
     if(Custom_App_Context.VibStreaming)UTIL_SEQ_SetTask(1U<<CFG_TASK_DT_SEND_ID,CFG_SCH_PRIO_1);
-  } else if(result==COMM_BUSY)CommRetryAt=now+DT_BLE_BUSY_RETRY_PERIOD_MS;
+  } else if(result==COMM_BUSY) {
+    CommRetryAt=now+DT_BLE_BUSY_RETRY_PERIOD_MS;
+    if (CommBleVibActive) CommBleTxWaiting=1U;
+  }
   else {
+    DT_VibDiagStop(DT_VIB_STOP_SEND_ERROR);
     CommFrameLength=0;DT_CommStop(COMM_SENSOR_ALL);DT_StopVibStream();CommDraining=0;
     DT_CommQueueStatus(COMM_STATUS_FAULT,COMM_SENSOR_ALL);
   }

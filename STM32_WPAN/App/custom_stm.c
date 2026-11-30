@@ -285,6 +285,9 @@ static SVCCTL_EvtAckStatus_t Custom_STM_Event_Handler(void *Event)
           Custom_STM_App_Notification(&Notification);
           /* USER CODE BEGIN EVT_BLUE_GATT_NOTIFICATION_COMPLETE_END */
 
+          if (notification_complete->Attr_Handle ==
+                  CustomContext.CustomVib_WaveHdle + CHARACTERISTIC_VALUE_ATTRIBUTE_OFFSET)
+            Custom_APP_BleWaveNotificationComplete();
           /* USER CODE END EVT_BLUE_GATT_NOTIFICATION_COMPLETE_END */
           break;
         }
@@ -292,7 +295,9 @@ static SVCCTL_EvtAckStatus_t Custom_STM_Event_Handler(void *Event)
         /* USER CODE BEGIN BLECORE_EVT */
         case ACI_GATT_TX_POOL_AVAILABLE_VSEVT_CODE:
           /* BLE TX pool is available again; let the app continue streaming. */
-          Custom_APP_TxPoolAvailable();
+          const aci_gatt_tx_pool_available_event_rp0 *pool =
+              (const aci_gatt_tx_pool_available_event_rp0 *)blecore_evt->data;
+          Custom_APP_TxPoolAvailable(pool->Available_Buffers);
           break;
 
         /* USER CODE END BLECORE_EVT */
@@ -480,7 +485,7 @@ void SVCCTL_InitCustomSvc(void)
                           SizeVib_Wave,
                           CHAR_PROP_NOTIFY,
                           ATTR_PERMISSION_NONE,
-                          GATT_NOTIFY_ATTRIBUTE_WRITE,
+                          GATT_NOTIFY_ATTRIBUTE_WRITE | GATT_NOTIFY_NOTIFICATION_COMPLETION,
                           0x10,
                           CHAR_VALUE_LEN_VARIABLE,
                           &(CustomContext.CustomVib_WaveHdle));

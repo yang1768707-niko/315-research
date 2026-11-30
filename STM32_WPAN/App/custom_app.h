@@ -102,7 +102,9 @@ void Custom_APP_Notification(Custom_App_ConnHandle_Not_evt_t *pNotification);
 /* BLE policy only; these accessors do not change Zigbee or STOP2 policy. */
 Custom_APP_WorkMode_t Custom_APP_GetWorkMode(void);
 Custom_APP_WorkMode_t Custom_APP_GetConfiguredWorkMode(void);
-void Custom_APP_TxPoolAvailable(void);
+void Custom_APP_TxPoolAvailable(uint16_t available_buffers);
+void Custom_APP_BleConnectionEventEnd(void);
+void Custom_APP_BleWaveNotificationComplete(void);
 void Custom_APP_Process(void);
 void Custom_APP_ProtocolMtu(uint16_t handle, uint16_t mtu);
 uint8_t Custom_APP_ProtocolStreaming(void);
